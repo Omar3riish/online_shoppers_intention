@@ -1,167 +1,150 @@
-import streamlit as st
-import pandas as pd
-import numpy as np
+from pathlib import Path
+import json
+
 import joblib
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.preprocessing import LabelEncoder
-import os
+import pandas as pd
+import streamlit as st
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.pipeline import Pipeline
 
-# Page configuration
+from model_utils import build_preprocessing_pipeline
+
+ROOT = Path(__file__).resolve().parent
+DATA_PATH = ROOT / "online_shoppers_intention.csv"
+ARTIFACT_DIR = ROOT / "artifacts"
+MODEL_PATH = ARTIFACT_DIR / "purchase_intent_pipeline.joblib"
+METADATA_PATH = ARTIFACT_DIR / "model_metadata.json"
+
 st.set_page_config(
-    page_title="Real-Time E-Commerce Purchase Intent Prediction",
-    page_icon="🛒",
-    layout="wide"
+    page_title="E-Commerce Purchase Intent",
+    page_icon="🛍️",
+    layout="wide",
 )
 
-st.title("🛒 Real-Time E-Commerce Purchase Intent Prediction")
-st.markdown(
-    "Predict user purchase intent in real time based on live clickstream behavior, "
-    "session metrics, and visitor attributes."
+st.title("E-Commerce Purchase Intent")
+st.caption(
+    "Session-level purchase-intent scoring using the UCI Online Shoppers "
+    "Purchasing Intention dataset. This is a portfolio prototype, not a live "
+    "clickstream or production recommendation system."
 )
 
-# Load dataset or train a fallback model if saved model is unavailable
+MONTHS = ["Feb", "Mar", "May", "June", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+VISITOR_TYPES = ["Returning_Visitor", "New_Visitor", "Other"]
+
+
 @st.cache_resource
-def load_or_train_model():
-    model_path = "purchase_intent_model.joblib"
-    data_path = "online_shoppers_intention.csv"
+def load_model():
+    """Load the notebook artifact, or train a clearly labelled demo model."""
+    if MODEL_PATH.exists():
+        pipeline = joblib.load(MODEL_PATH)
+        metadata = {}
+        if METADATA_PATH.exists():
+            metadata = json.loads(METADATA_PATH.read_text(encoding="utf-8"))
+        return pipeline, float(metadata.get("optimal_f1_threshold", 0.5)), "notebook artifact", None
 
-    if os.path.exists(model_path):
-        return joblib.load(model_path), None
+    if not DATA_PATH.exists():
+        raise FileNotFoundError(
+            "The model artifact and source CSV are missing. Add the dataset "
+            "to the repository or run the notebook to generate artifacts."
+        )
 
-    if os.path.exists(data_path):
-        df = pd.read_csv(data_path)
-        df = df.dropna()
+    data = pd.read_csv(DATA_PATH).drop_duplicates().copy()
+    X = data.drop(columns=["Revenue"])
+    y = data["Revenue"].astype(int)
 
-        le_month = LabelEncoder()
-        le_visitor = LabelEncoder()
-
-        df["Month_enc"] = le_month.fit_transform(df["Month"].astype(str))
-        df["VisitorType_enc"] = le_visitor.fit_transform(df["VisitorType"].astype(str))
-        df["Weekend_enc"] = df["Weekend"].astype(int)
-
-        feature_cols = [
-            "Administrative", "Administrative_Duration",
-            "Informational", "Informational_Duration",
-            "ProductRelated", "ProductRelated_Duration",
-            "BounceRates", "ExitRates", "PageValues",
-            "SpecialDay", "Month_enc", "OperatingSystems",
-            "Browser", "Region", "TrafficType",
-            "VisitorType_enc", "Weekend_enc"
-        ]
-
-        X = df[feature_cols]
-        y = df["Revenue"].astype(int)
-
-        model = RandomForestClassifier(n_estimators=100, random_state=42, class_weight="balanced")
-        model.fit(X, y)
-
-        encoders = {"Month": le_month, "VisitorType": le_visitor}
-        joblib.dump((model, encoders), model_path)
-        return (model, encoders), df
-
-    return None, None
+    pipeline = Pipeline([
+        ("prep", build_preprocessing_pipeline(include_page_values=True)),
+        ("clf", HistGradientBoostingClassifier(
+            min_samples_leaf=60,
+            max_leaf_nodes=23,
+            max_iter=150,
+            learning_rate=0.02,
+            l2_regularization=1.0,
+            random_state=42,
+        )),
+    ])
+    pipeline.fit(X, y)
+    return pipeline, 0.5, "app demo model (trained on the bundled dataset)", (
+        "The saved notebook artifact was not found. The app trained a demo model "
+        "on the bundled dataset; its displayed probability is illustrative and "
+        "the notebook's held-out test metrics do not describe this fitted model."
+    )
 
 
-loaded, sample_df = load_or_train_model()
+try:
+    model, threshold, model_source, model_notice = load_model()
+except Exception as exc:
+    st.error(f"Model could not be loaded: {exc}")
+    st.stop()
 
-# Sidebar inputs for live session simulation
-st.sidebar.header("📊 Live Session Parameters")
+st.caption(f"Model source: {model_source}")
+if model_notice:
+    st.warning(model_notice)
 
-admin_pages = st.sidebar.number_input("Administrative Pages Visited", min_value=0, max_value=50, value=2)
-admin_dur = st.sidebar.number_input("Administrative Duration (sec)", min_value=0.0, max_value=5000.0, value=45.0)
+with st.sidebar:
+    st.header("Session inputs")
+    st.caption("Enter a completed or in-progress session summary.")
+    admin_pages = st.number_input("Administrative pages", 0, 50, 2)
+    admin_duration = st.number_input("Administrative duration (seconds)", 0.0, 5000.0, 45.0)
+    info_pages = st.number_input("Informational pages", 0, 50, 0)
+    info_duration = st.number_input("Informational duration (seconds)", 0.0, 5000.0, 0.0)
+    product_pages = st.number_input("Product-related pages", 0, 500, 15)
+    product_duration = st.number_input("Product-related duration (seconds)", 0.0, 20000.0, 450.0)
+    bounce_rate = st.slider("Bounce rate", 0.0, 1.0, 0.02, 0.005)
+    exit_rate = st.slider("Exit rate", 0.0, 1.0, 0.03, 0.005)
+    page_values = st.number_input("Page values", 0.0, 10000.0, 0.0)
+    special_day = st.slider("Special-day proximity", 0.0, 1.0, 0.0, 0.1)
+    month = st.selectbox("Month", MONTHS, index=8)
+    visitor_type = st.selectbox("Visitor type", VISITOR_TYPES)
+    weekend = st.checkbox("Weekend session")
+    operating_system = st.selectbox("Operating system code", list(range(1, 9)), index=1)
+    browser = st.selectbox("Browser code", list(range(1, 14)), index=1)
+    region = st.selectbox("Region code", list(range(1, 10)))
+    traffic_type = st.selectbox("Traffic type code", list(range(1, 21)), index=1)
 
-info_pages = st.sidebar.number_input("Informational Pages Visited", min_value=0, max_value=50, value=0)
-info_dur = st.sidebar.number_input("Informational Duration (sec)", min_value=0.0, max_value=5000.0, value=0.0)
+session = pd.DataFrame([{
+    "Administrative": admin_pages,
+    "Administrative_Duration": admin_duration,
+    "Informational": info_pages,
+    "Informational_Duration": info_duration,
+    "ProductRelated": product_pages,
+    "ProductRelated_Duration": product_duration,
+    "BounceRates": bounce_rate,
+    "ExitRates": exit_rate,
+    "PageValues": page_values,
+    "SpecialDay": special_day,
+    "Month": month,
+    "OperatingSystems": operating_system,
+    "Browser": browser,
+    "Region": region,
+    "TrafficType": traffic_type,
+    "VisitorType": visitor_type,
+    "Weekend": weekend,
+}])
 
-prod_pages = st.sidebar.number_input("Product-Related Pages Visited", min_value=0, max_value=500, value=15)
-prod_dur = st.sidebar.number_input("Product-Related Duration (sec)", min_value=0.0, max_value=20000.0, value=450.0)
+probability = float(model.predict_proba(session)[0, 1])
+prediction = probability >= threshold
 
-bounce_rate = st.sidebar.slider("Bounce Rate", min_value=0.0, max_value=0.2, value=0.02, step=0.005)
-exit_rate = st.sidebar.slider("Exit Rate", min_value=0.0, max_value=0.2, value=0.03, step=0.005)
-page_values = st.sidebar.number_input("Page Values ($)", min_value=0.0, max_value=500.0, value=12.5)
-special_day = st.sidebar.slider("Special Day Closeness", min_value=0.0, max_value=1.0, value=0.0, step=0.2)
-
-month = st.sidebar.selectbox("Month", ["Feb", "Mar", "May", "June", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], index=8)
-visitor_type = st.sidebar.selectbox("Visitor Type", ["Returning_Visitor", "New_Visitor", "Other"], index=0)
-weekend = st.sidebar.checkbox("Weekend Session", value=False)
-
-os_type = st.sidebar.number_input("Operating System ID", min_value=1, max_value=8, value=2)
-browser = st.sidebar.number_input("Browser ID", min_value=1, max_value=13, value=2)
-region = st.sidebar.number_input("Region ID", min_value=1, max_value=9, value=1)
-traffic_type = st.sidebar.number_input("Traffic Type ID", min_value=1, max_value=20, value=2)
-
-# Main Dashboard Layout
-col1, col2 = st.columns([1.2, 1])
-
-with col1:
-    st.subheader("🔍 Current Session Overview")
-    session_summary = pd.DataFrame({
-        "Metric": [
-            "Product Pages Viewed",
-            "Product Time Spent (s)",
-            "Page Values ($)",
-            "Bounce Rate",
-            "Exit Rate",
-            "Visitor Type",
-            "Month"
-        ],
-        "Value": [
-            prod_pages,
-            f"{prod_dur:.1f}s",
-            f"${page_values:.2f}",
-            f"{bounce_rate:.3f}",
-            f"{exit_rate:.3f}",
-            visitor_type,
-            month
-        ]
-    })
-    st.table(session_summary)
-
-with col2:
-    st.subheader("🎯 Real-Time Intent Prediction")
-
-    if loaded is not None:
-        model, encoders = loaded
-        try:
-            month_enc = encoders["Month"].transform([month])[0]
-        except Exception:
-            month_enc = 0
-        try:
-            visitor_enc = encoders["VisitorType"].transform([visitor_type])[0]
-        except Exception:
-            visitor_enc = 0
-
-        input_features = np.array([[
-            admin_pages, admin_dur,
-            info_pages, info_dur,
-            prod_pages, prod_dur,
-            bounce_rate, exit_rate, page_values,
-            special_day, month_enc, os_type,
-            browser, region, traffic_type,
-            visitor_enc, int(weekend)
-        ]])
-
-        prob = model.predict_proba(input_features)[0][1]
-        pred = int(prob >= 0.5)
-
-        st.metric(label="Purchase Probability", value=f"{prob * 100:.1f}%")
-        st.progress(float(prob))
-
-        if pred == 1:
-            st.success("✅ **High Purchase Intent Detected!** Recommend live checkout assist or loyalty perk.")
-        else:
-            st.warning("⚠️ **Low Purchase Intent.** Consider triggering a targeted discount or product recommendation.")
+left, right = st.columns([1, 1])
+with left:
+    st.subheader("Session summary")
+    st.dataframe(session.T.rename(columns={0: "Input"}), use_container_width=True)
+with right:
+    st.subheader("Purchase probability")
+    st.metric("Estimated probability", f"{probability:.1%}")
+    st.progress(probability)
+    st.caption(f"Decision threshold: {threshold:.3f}")
+    if prediction:
+        st.success("The model classifies this session as likely to purchase.")
     else:
-        # Heuristic fallback if CSV/model is not present in directory
-        heuristic_score = min(1.0, max(0.0, (page_values * 0.03) + (prod_pages * 0.01) - (bounce_rate * 2.0)))
-        st.metric(label="Estimated Intent Score (Heuristic Mode)", value=f"{heuristic_score * 100:.1f}%")
-        st.progress(float(heuristic_score))
-        st.info("ℹ️ Place `online_shoppers_intention.csv` in the repository root to activate full Random Forest model training.")
+        st.info("The model classifies this session as unlikely to purchase.")
 
-if sample_df is not None:
-    st.markdown("---")
-    st.subheader("📈 Dataset Insights (`online_shoppers_intention.csv`)")
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Total Sessions", f"{len(sample_df):,}")
-    c2.metric("Overall Conversion Rate", f"{sample_df['Revenue'].mean() * 100:.2f}%")
-    c3.metric("Avg Page Value (Buyers)", f"${sample_df[sample_df['Revenue'] == True]['PageValues'].mean():.2f}")
+st.divider()
+st.subheader("How to interpret this result")
+st.write(
+    "This score estimates the probability that a session resembles purchasing "
+    "sessions in the historical UCI dataset. It does not prove that a visitor "
+    "will buy, identify the causal effect of a discount, or establish that an "
+    "intervention will increase profit. Test any business action with a properly "
+    "designed experiment."
+)
