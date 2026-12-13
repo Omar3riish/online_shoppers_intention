@@ -16,13 +16,14 @@ DATA_PATH = ROOT / "online_shoppers_intention.csv"
 
 def _sample_data(n=600):
     data = pd.read_csv(DATA_PATH).drop_duplicates()
-    return train_test_split(
+    X_train, _, y_train, _ = train_test_split(
         data.drop(columns=["Revenue"]),
         data["Revenue"].astype(int),
         train_size=n,
         random_state=42,
         stratify=data["Revenue"].astype(int),
-    )[0:2]
+    )
+    return X_train, y_train
 
 
 def _small_model():
